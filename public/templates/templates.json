@@ -1,0 +1,42 @@
+[
+  {
+    "id": "summer-fresh",
+    "name": "夏日清爽风",
+    "src": "/templates/夏日清爽风.png"
+  },
+  {
+    "id": "cream-minimal",
+    "name": "奶油极简风",
+    "src": "/templates/奶油极简风.png"
+  },
+  {
+    "id": "french-vintage",
+    "name": "轻法式复古风",
+    "src": "/templates/轻法式复古风.png"
+  },
+  {
+    "id": "korean-fresh",
+    "name": "韩系清新风",
+    "src": "/templates/韩系清新风.png"
+  },
+  {
+    "id": "morandi",
+    "name": "莫兰迪配色风",
+    "src": "/templates/莫兰迪配色风.png"
+  },
+  {
+    "id": "pink-soft",
+    "name": "粉色温柔风",
+    "src": "/templates/粉色温柔风.png"
+  },
+  {
+    "id": "japanese-journal",
+    "name": "日系手帐风",
+    "src": "/templates/日系手帐风.png"
+  },
+  {
+    "id": "gray-minimal",
+    "name": "高级灰极简风",
+    "src": "/templates/高级灰极简风.png"
+  }
+]
