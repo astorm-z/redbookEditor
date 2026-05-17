@@ -22,7 +22,7 @@ import {
 import Konva from 'konva';
 import type { KonvaEventObject } from 'konva/lib/Node';
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Group, Image as KonvaImage, Layer, Rect, Stage, Text as KonvaText, Transformer } from 'react-konva';
+import { Group, Image as KonvaImage, Layer, Line, Rect, Stage, Text as KonvaText, Transformer } from 'react-konva';
 
 const CANVAS_WIDTH = 1080;
 const CANVAS_HEIGHT = 1440;
@@ -38,10 +38,11 @@ type ToolMode = 'select' | 'text' | 'image';
 type ToastKind = 'success' | 'error' | 'info';
 type TextAlign = 'left' | 'center' | 'right';
 type BackgroundFit = 'cover' | 'contain' | 'stretch' | 'repeat';
+type FlowFormat = 'plain' | 'markdown';
 
 type BaseElement = {
   id: string;
-  type: 'text' | 'image';
+  type: 'text' | 'image' | 'markdown';
   x: number;
   y: number;
   width: number;
@@ -67,6 +68,7 @@ type TextElement = BaseElement & {
   flowSegmentIndex?: number;
   flowStartOffset?: number;
   flowEndOffset?: number;
+  flowFormat?: FlowFormat;
 };
 
 type ImageElement = BaseElement & {
@@ -74,7 +76,55 @@ type ImageElement = BaseElement & {
   src: string;
 };
 
-type CanvasElement = TextElement | ImageElement;
+type MarkdownTextRun = {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: TextElement['fontWeight'];
+  italic: boolean;
+  fill: string;
+  letterSpacing: number;
+  code: boolean;
+};
+
+type MarkdownDrawLine = {
+  id: string;
+  y: number;
+  height: number;
+  sourceStart: number;
+  sourceEnd: number;
+  quoteBar?: boolean;
+  divider?: boolean;
+  runs: MarkdownTextRun[];
+};
+
+type MarkdownElement = BaseElement & {
+  type: 'markdown';
+  text: string;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: TextElement['fontWeight'];
+  fill: string;
+  align: TextAlign;
+  lineHeight: number;
+  letterSpacing: number;
+  backgroundColor: string;
+  padding: number;
+  lines: MarkdownDrawLine[];
+  flowId: string;
+  flowSegmentIndex: number;
+  flowStartOffset: number;
+  flowEndOffset: number;
+  flowFormat: 'markdown';
+};
+
+type FlowElement = TextElement | MarkdownElement;
+
+type CanvasElement = TextElement | ImageElement | MarkdownElement;
 
 type BackgroundImage = {
   src: string;
@@ -98,6 +148,7 @@ type Snapshot = {
   articleText: string;
   flowText: string;
   flowId: string | null;
+  flowFormat: FlowFormat;
   hasFlowLayout: boolean;
 };
 
@@ -150,6 +201,43 @@ type FlowChunk = {
   endOffset: number;
   lines: FlowLine[];
 };
+
+type MarkdownRun = {
+  text: string;
+  sourceStart: number;
+  sourceEnd: number;
+  bold: boolean;
+  italic: boolean;
+  code: boolean;
+};
+
+type MarkdownBlock = {
+  type: 'paragraph' | 'heading' | 'quote' | 'ul' | 'ol' | 'hr';
+  level?: 1 | 2 | 3 | 4 | 5 | 6;
+  marker?: string;
+  sourceStart: number;
+  sourceEnd: number;
+  runs: MarkdownRun[];
+};
+
+type MarkdownChunk = {
+  text: string;
+  startOffset: number;
+  endOffset: number;
+  lines: MarkdownDrawLine[];
+};
+
+type MarkdownRunStyle = {
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: TextElement['fontWeight'];
+  italic: boolean;
+  fill: string;
+  letterSpacing: number;
+  code: boolean;
+};
+
+type MarkdownLayoutLine = Omit<MarkdownDrawLine, 'id'>;
 
 type InlineEditorState = {
   pageId: string;
@@ -241,6 +329,7 @@ const textSwatches = ['#111827', '#ef4444', '#f97316', '#eab308', '#22c55e', '#0
 const fontWeights: TextElement['fontWeight'][] = ['400', '600', '700', '800'];
 const textAligns: TextAlign[] = ['left', 'center', 'right'];
 const backgroundFits: BackgroundFit[] = ['cover', 'contain', 'stretch', 'repeat'];
+const flowFormats: FlowFormat[] = ['plain', 'markdown'];
 
 const defaultTextStyle: TextStylePreferences = {
   fontFamily: fontOptions[1]?.value ?? fontOptions[0].value,
@@ -278,7 +367,20 @@ const textStylePreferenceKeys: ReadonlySet<keyof TextStylePreferences> = new Set
   'opacity',
 ]);
 
-const cloneElements = (elements: CanvasElement[]) => elements.map((element) => ({ ...element }));
+const cloneElements = (elements: CanvasElement[]): CanvasElement[] =>
+  elements.map((element) => {
+    if (element.type === 'markdown') {
+      return {
+        ...element,
+        lines: element.lines.map((line) => ({
+          ...line,
+          runs: line.runs.map((run) => ({ ...run })),
+        })),
+      };
+    }
+
+    return { ...element };
+  });
 
 const clonePage = (page: Page): Page => ({
   ...page,
@@ -317,6 +419,9 @@ const readTextAlign = (value: unknown, fallback: TextAlign) => (textAligns.inclu
 
 const readBackgroundFit = (value: unknown, fallback: BackgroundFit) =>
   backgroundFits.includes(value as BackgroundFit) ? (value as BackgroundFit) : fallback;
+
+const readFlowFormat = (value: unknown, fallback: FlowFormat) =>
+  flowFormats.includes(value as FlowFormat) ? (value as FlowFormat) : fallback;
 
 const normalizePreferences = (input: unknown): EditorPreferences => {
   if (!isRecord(input)) {
@@ -410,6 +515,53 @@ const createPage = (index: number, preferences: EditorPreferences, backgroundIma
   generatedByAutoLayout: false,
 });
 
+const normalizeMarkdownLines = (input: unknown): MarkdownDrawLine[] => {
+  if (!Array.isArray(input)) {
+    return [];
+  }
+
+  return input
+    .map((line, lineIndex): MarkdownDrawLine | null => {
+      if (!isRecord(line)) {
+        return null;
+      }
+
+      const runsInput = Array.isArray(line.runs) ? line.runs : [];
+      return {
+        id: readString(line.id, `line-${lineIndex}`),
+        y: readNumber(line.y, 0, 0, CANVAS_HEIGHT * 3),
+        height: readNumber(line.height, 1, 1, CANVAS_HEIGHT),
+        sourceStart: Math.round(readNumber(line.sourceStart, 0, 0, 1_000_000)),
+        sourceEnd: Math.round(readNumber(line.sourceEnd, 0, 0, 1_000_000)),
+        quoteBar: line.quoteBar === true,
+        divider: line.divider === true,
+        runs: runsInput
+          .map((run): MarkdownTextRun | null => {
+            if (!isRecord(run)) {
+              return null;
+            }
+
+            return {
+              text: readString(run.text, ''),
+              x: readNumber(run.x, 0, -CANVAS_WIDTH * 2, CANVAS_WIDTH * 3),
+              y: readNumber(run.y, 0, 0, CANVAS_HEIGHT * 3),
+              width: readNumber(run.width, 0, 0, CANVAS_WIDTH * 3),
+              height: readNumber(run.height, 1, 1, CANVAS_HEIGHT),
+              fontFamily: readString(run.fontFamily, defaultTextStyle.fontFamily),
+              fontSize: readNumber(run.fontSize, defaultTextStyle.fontSize, 8, 260),
+              fontWeight: readFontWeight(run.fontWeight, defaultTextStyle.fontWeight),
+              italic: run.italic === true,
+              fill: readString(run.fill, defaultTextStyle.fill),
+              letterSpacing: readNumber(run.letterSpacing, defaultTextStyle.letterSpacing, -20, 60),
+              code: run.code === true,
+            };
+          })
+          .filter((run): run is MarkdownTextRun => Boolean(run)),
+      };
+    })
+    .filter((line): line is MarkdownDrawLine => Boolean(line));
+};
+
 const normalizeBackgroundImage = (input: unknown, fallbackFit: BackgroundFit): BackgroundImage | null => {
   if (!isRecord(input)) {
     return null;
@@ -473,8 +625,41 @@ const normalizeCanvasElement = (input: unknown, preferences: EditorPreferences, 
             flowSegmentIndex: Math.round(readNumber(input.flowSegmentIndex, 0, 0, MAX_PAGES - 1)),
             flowStartOffset,
             flowEndOffset,
+            flowFormat: readFlowFormat(input.flowFormat, 'plain'),
           }
         : {}),
+    };
+  }
+
+  if (type === 'markdown') {
+    const base = normalizeBaseElement(input, index);
+    const flowId = readString(input.flowId, '').trim();
+    if (!flowId) {
+      return null;
+    }
+
+    const flowStartOffset = readNumber(input.flowStartOffset, 0, 0, 1_000_000);
+    const flowEndOffset = readNumber(input.flowEndOffset, flowStartOffset, flowStartOffset, 1_000_000);
+
+    return {
+      ...base,
+      type: 'markdown',
+      text: readString(input.text, ''),
+      fontFamily: readString(input.fontFamily, preferences.textStyle.fontFamily),
+      fontSize: readNumber(input.fontSize, preferences.textStyle.fontSize, 8, 260),
+      fontWeight: readFontWeight(input.fontWeight, preferences.textStyle.fontWeight),
+      fill: readString(input.fill, preferences.textStyle.fill),
+      align: readTextAlign(input.align, preferences.textStyle.align),
+      lineHeight: readNumber(input.lineHeight, preferences.textStyle.lineHeight, 0.6, 3),
+      letterSpacing: readNumber(input.letterSpacing, preferences.textStyle.letterSpacing, -20, 60),
+      backgroundColor: readString(input.backgroundColor, preferences.textStyle.backgroundColor),
+      padding: readNumber(input.padding, preferences.textStyle.padding, 0, 120),
+      lines: normalizeMarkdownLines(input.lines),
+      flowId,
+      flowSegmentIndex: Math.round(readNumber(input.flowSegmentIndex, 0, 0, MAX_PAGES - 1)),
+      flowStartOffset,
+      flowEndOffset,
+      flowFormat: 'markdown',
     };
   }
 
@@ -534,8 +719,13 @@ const normalizeWorkspace = (input: unknown, preferences: EditorPreferences): Wor
     savedFlowId ||
     pages
       .flatMap((page) => page.elements)
-      .find((element): element is TextElement => element.type === 'text' && Boolean(element.flowId))?.flowId ||
+      .find((element): element is FlowElement => (element.type === 'text' || element.type === 'markdown') && Boolean(element.flowId))?.flowId ||
     null;
+  const savedFlowFormat = readFlowFormat(input.flowFormat, 'plain');
+  const derivedFlowFormat =
+    savedFlowFormat === 'markdown' || pages.some((page) => page.elements.some((element) => element.type === 'markdown' && element.flowId === derivedFlowId))
+      ? 'markdown'
+      : 'plain';
   const activePageIdInput = readString(input.activePageId, pages[0].id);
   const activePageId = pages.some((page) => page.id === activePageIdInput) ? activePageIdInput : pages[0].id;
   const flowText = readString(input.flowText, '');
@@ -547,6 +737,7 @@ const normalizeWorkspace = (input: unknown, preferences: EditorPreferences): Wor
     articleText: readString(input.articleText, flowText),
     flowText,
     flowId: derivedFlowId,
+    flowFormat: derivedFlowFormat,
     hasFlowLayout: input.hasFlowLayout === true && Boolean(derivedFlowId),
   };
 };
@@ -584,7 +775,7 @@ const createInitialEditorState = (): InitialEditorState => {
   if (workspace) {
     const restoredPages =
       workspace.hasFlowLayout && workspace.flowId
-        ? reflowPages(workspace.flowText, workspace.pages, preferences, workspace.flowId, workspace.pages[0]?.backgroundImage ?? null).pages
+        ? reflowPages(workspace.flowText, workspace.pages, preferences, workspace.flowId, workspace.flowFormat, workspace.pages[0]?.backgroundImage ?? null).pages
         : workspace.pages;
     const restoredActivePageId = restoredPages.some((page) => page.id === workspace.activePageId) ? workspace.activePageId : restoredPages[0]?.id ?? '';
 
@@ -607,6 +798,7 @@ const createInitialEditorState = (): InitialEditorState => {
     articleText: '',
     flowText: '',
     flowId: null,
+    flowFormat: 'plain',
     hasFlowLayout: false,
     restoredFromWorkspace: false,
   };
@@ -660,7 +852,7 @@ const buildTextElement = (
   text: string,
   preferences: EditorPreferences,
   index: number,
-  flowMeta?: Pick<TextElement, 'flowId' | 'flowSegmentIndex' | 'flowStartOffset' | 'flowEndOffset'>,
+  flowMeta?: Pick<TextElement, 'flowId' | 'flowSegmentIndex' | 'flowStartOffset' | 'flowEndOffset' | 'flowFormat'>,
 ): TextElement => {
   const marginX = 96;
   const marginY = 120;
@@ -686,6 +878,44 @@ const buildTextElement = (
     backgroundColor: preferences.textStyle.backgroundColor,
     padding: preferences.textStyle.padding,
     ...flowMeta,
+  };
+};
+
+const buildMarkdownElement = (
+  chunk: MarkdownChunk,
+  preferences: EditorPreferences,
+  index: number,
+  flowId: string,
+): MarkdownElement => {
+  const marginX = 96;
+  const marginY = 120;
+
+  return {
+    id: makeId(),
+    type: 'markdown',
+    x: marginX,
+    y: marginY,
+    width: CANVAS_WIDTH - marginX * 2,
+    height: CANVAS_HEIGHT - marginY * 2,
+    rotation: 0,
+    opacity: preferences.textStyle.opacity,
+    zIndex: index + 1,
+    text: chunk.text,
+    fontFamily: preferences.textStyle.fontFamily,
+    fontSize: preferences.textStyle.fontSize,
+    fontWeight: preferences.textStyle.fontWeight,
+    fill: preferences.textStyle.fill,
+    align: preferences.textStyle.align,
+    lineHeight: preferences.textStyle.lineHeight,
+    letterSpacing: preferences.textStyle.letterSpacing,
+    backgroundColor: preferences.textStyle.backgroundColor,
+    padding: preferences.textStyle.padding,
+    lines: chunk.lines,
+    flowId,
+    flowSegmentIndex: index,
+    flowStartOffset: chunk.startOffset,
+    flowEndOffset: chunk.endOffset,
+    flowFormat: 'markdown',
   };
 };
 
@@ -717,6 +947,69 @@ const getTextFont = (style: TextStylePreferences) => {
   return `${weight} ${style.fontSize}px ${style.fontFamily}`;
 };
 
+const getRunFont = (style: MarkdownRunStyle) => {
+  const weight = style.fontWeight === '400' ? '400' : '700';
+  const italic = style.italic ? 'italic ' : '';
+  return `${italic}${weight} ${style.fontSize}px ${style.fontFamily}`;
+};
+
+const withAlpha = (color: string, alpha: number) => {
+  if (/^#[0-9a-f]{6}$/i.test(color)) {
+    const value = Number.parseInt(color.slice(1), 16);
+    const red = (value >> 16) & 255;
+    const green = (value >> 8) & 255;
+    const blue = value & 255;
+    return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+  }
+
+  return `rgba(17, 24, 39, ${alpha})`;
+};
+
+const getMarkdownBlockStyle = (block: MarkdownBlock, preferences: EditorPreferences): MarkdownRunStyle => {
+  const base = preferences.textStyle;
+  const headingScale =
+    block.level === 1
+      ? 1.45
+      : block.level === 2
+        ? 1.25
+        : block.level === 3
+          ? 1.12
+          : block.level === 4
+            ? 1.04
+            : block.level === 5
+              ? 0.96
+              : block.level === 6
+                ? 0.9
+                : 1;
+
+  return {
+    fontFamily: block.type === 'hr' ? base.fontFamily : base.fontFamily,
+    fontSize: block.type === 'heading' ? Math.round(base.fontSize * headingScale) : base.fontSize,
+    fontWeight: block.type === 'heading' ? '700' : base.fontWeight,
+    italic: false,
+    fill: base.fill,
+    letterSpacing: base.letterSpacing,
+    code: false,
+  };
+};
+
+const getMarkdownRunStyle = (block: MarkdownBlock, run: MarkdownRun, preferences: EditorPreferences): MarkdownRunStyle => {
+  const blockStyle = getMarkdownBlockStyle(block, preferences);
+  return {
+    ...blockStyle,
+    fontFamily: run.code ? '"Consolas", "Menlo", "Monaco", "Microsoft YaHei", monospace' : blockStyle.fontFamily,
+    fontSize: run.code ? Math.max(10, Math.round(blockStyle.fontSize * 0.9)) : blockStyle.fontSize,
+    fontWeight: run.bold || block.type === 'heading' ? '700' : blockStyle.fontWeight,
+    italic: run.italic,
+    code: run.code,
+  };
+};
+
+const measureMarkdownText = (context: CanvasRenderingContext2D, value: string, style: MarkdownRunStyle) => {
+  context.font = getRunFont(style);
+  return context.measureText(value).width + Math.max(0, value.length - 1) * style.letterSpacing;
+};
+
 const appendLineToPages = (pages: FlowLine[][], currentLines: FlowLine[], line: FlowLine, maxLinesPerPage: number) => {
   if (currentLines.length >= maxLinesPerPage) {
     pages.push([...currentLines]);
@@ -724,6 +1017,404 @@ const appendLineToPages = (pages: FlowLine[][], currentLines: FlowLine[], line: 
   }
 
   currentLines.push(line);
+};
+
+const parseInlineMarkdown = (content: string, sourceStart: number): MarkdownRun[] => {
+  const runs: MarkdownRun[] = [];
+  let buffer = '';
+  let bufferStart = sourceStart;
+  let bold = false;
+  let italic = false;
+  let code = false;
+  let index = 0;
+
+  const flush = (endIndex: number) => {
+    if (!buffer) {
+      bufferStart = sourceStart + endIndex;
+      return;
+    }
+
+    runs.push({
+      text: buffer,
+      sourceStart: bufferStart,
+      sourceEnd: sourceStart + endIndex,
+      bold,
+      italic,
+      code,
+    });
+    buffer = '';
+    bufferStart = sourceStart + endIndex;
+  };
+
+  while (index < content.length) {
+    const char = content[index];
+    const nextTwo = content.slice(index, index + 2);
+    const nextThree = content.slice(index, index + 3);
+
+    if (!code && nextThree === '***') {
+      flush(index);
+      bold = !bold;
+      italic = !italic;
+      index += 3;
+      bufferStart = sourceStart + index;
+      continue;
+    }
+
+    if (!code && nextTwo === '**') {
+      flush(index);
+      bold = !bold;
+      index += 2;
+      bufferStart = sourceStart + index;
+      continue;
+    }
+
+    if (!code && char === '*' && content[index + 1] !== '*') {
+      flush(index);
+      italic = !italic;
+      index += 1;
+      bufferStart = sourceStart + index;
+      continue;
+    }
+
+    if (char === '`') {
+      flush(index);
+      code = !code;
+      index += 1;
+      bufferStart = sourceStart + index;
+      continue;
+    }
+
+    buffer += char;
+    index += 1;
+  }
+
+  flush(content.length);
+
+  return runs.length
+    ? runs
+    : [
+        {
+          text: '',
+          sourceStart,
+          sourceEnd: sourceStart,
+          bold: false,
+          italic: false,
+          code: false,
+        },
+      ];
+};
+
+const parseMarkdownBlocks = (text: string): MarkdownBlock[] => {
+  const blocks: MarkdownBlock[] = [];
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  let offset = 0;
+
+  for (const rawLine of lines) {
+    const lineStart = offset;
+    const lineEnd = lineStart + rawLine.length;
+    const trimmed = rawLine.trim();
+    let block: MarkdownBlock;
+
+    const heading = rawLine.match(/^(#{1,6})\s+(.+)$/);
+    const unordered = rawLine.match(/^(\s*)[-*+]\s+(.+)$/);
+    const ordered = rawLine.match(/^(\s*)\d+[.)]\s+(.+)$/);
+    const quote = rawLine.match(/^>\s?(.*)$/);
+    const hr = /^([-*_])(?:\s*\1){2,}\s*$/.test(trimmed);
+
+    if (!trimmed) {
+      block = {
+        type: 'paragraph',
+        sourceStart: lineStart,
+        sourceEnd: lineEnd,
+        runs: [{ text: '', sourceStart: lineStart, sourceEnd: lineStart, bold: false, italic: false, code: false }],
+      };
+    } else if (heading) {
+      const markerLength = heading[1].length + 1;
+      block = {
+        type: 'heading',
+        level: clamp(heading[1].length, 1, 6) as 1 | 2 | 3 | 4 | 5 | 6,
+        sourceStart: lineStart,
+        sourceEnd: lineEnd,
+        runs: parseInlineMarkdown(heading[2], lineStart + markerLength),
+      };
+    } else if (hr) {
+      block = {
+        type: 'hr',
+        sourceStart: lineStart,
+        sourceEnd: lineEnd,
+        runs: [],
+      };
+    } else if (quote) {
+      const contentStart = rawLine.indexOf(quote[1]);
+      block = {
+        type: 'quote',
+        sourceStart: lineStart,
+        sourceEnd: lineEnd,
+        runs: parseInlineMarkdown(quote[1], lineStart + Math.max(contentStart, 0)),
+      };
+    } else if (unordered) {
+      const contentStart = rawLine.indexOf(unordered[2]);
+      block = {
+        type: 'ul',
+        marker: '•',
+        sourceStart: lineStart,
+        sourceEnd: lineEnd,
+        runs: parseInlineMarkdown(unordered[2], lineStart + contentStart),
+      };
+    } else if (ordered) {
+      const contentStart = rawLine.indexOf(ordered[2]);
+      const marker = rawLine.trimStart().match(/^(\d+)/)?.[1] ?? '1';
+      block = {
+        type: 'ol',
+        marker: `${marker}.`,
+        sourceStart: lineStart,
+        sourceEnd: lineEnd,
+        runs: parseInlineMarkdown(ordered[2], lineStart + contentStart),
+      };
+    } else {
+      block = {
+        type: 'paragraph',
+        sourceStart: lineStart,
+        sourceEnd: lineEnd,
+        runs: parseInlineMarkdown(rawLine, lineStart),
+      };
+    }
+
+    blocks.push(block);
+    offset = lineEnd + 1;
+  }
+
+  return blocks.length
+    ? blocks
+    : [
+        {
+          type: 'paragraph',
+          sourceStart: 0,
+          sourceEnd: 0,
+          runs: [{ text: '', sourceStart: 0, sourceEnd: 0, bold: false, italic: false, code: false }],
+        },
+      ];
+};
+
+const splitMarkdownRun = (context: CanvasRenderingContext2D, run: MarkdownRun, style: MarkdownRunStyle, maxWidth: number) => {
+  if (!run.text) {
+    return [{ ...run }];
+  }
+
+  const parts: MarkdownRun[] = [];
+  let text = '';
+  let start = run.sourceStart;
+
+  for (let index = 0; index < run.text.length; index += 1) {
+    const char = run.text[index];
+    const nextText = `${text}${char}`;
+    if (text && measureMarkdownText(context, nextText, style) > maxWidth) {
+      parts.push({
+        ...run,
+        text,
+        sourceStart: start,
+        sourceEnd: run.sourceStart + index,
+      });
+      text = char;
+      start = run.sourceStart + index;
+    } else {
+      text = nextText;
+    }
+  }
+
+  if (text) {
+    parts.push({
+      ...run,
+      text,
+      sourceStart: start,
+      sourceEnd: run.sourceEnd,
+    });
+  }
+
+  return parts;
+};
+
+const layoutMarkdownBlock = (block: MarkdownBlock, preferences: EditorPreferences, contentWidth: number): MarkdownLayoutLine[] => {
+  const context = getMeasureContext();
+  if (!context) {
+    return [];
+  }
+
+  const base = preferences.textStyle;
+  const blockStyle = getMarkdownBlockStyle(block, preferences);
+  const lineHeight = Math.max(1, blockStyle.fontSize * base.lineHeight);
+  const blockGap = block.type === 'heading' ? Math.round(base.fontSize * 0.32) : Math.round(base.fontSize * 0.18);
+  const indent = block.type === 'ul' || block.type === 'ol' ? 16 : block.type === 'quote' ? 34 : 0;
+  const markerWidth = block.type === 'ul' || block.type === 'ol' ? 30 : 0;
+  const xStart = indent + markerWidth;
+  const maxLineWidth = Math.max(48, contentWidth - xStart);
+
+  if (block.type === 'hr') {
+    return [
+      {
+        y: 0,
+        height: Math.max(24, lineHeight * 0.8),
+        sourceStart: block.sourceStart,
+        sourceEnd: block.sourceEnd,
+        divider: true,
+        runs: [],
+      },
+    ];
+  }
+
+  if (!block.runs.some((run) => run.text)) {
+    return [
+      {
+        y: 0,
+        height: Math.max(lineHeight * 0.72, 16),
+        sourceStart: block.sourceStart,
+        sourceEnd: block.sourceEnd,
+        quoteBar: block.type === 'quote',
+        runs: [],
+      },
+    ];
+  }
+
+  const lines: MarkdownLayoutLine[] = [];
+  let currentRuns: MarkdownTextRun[] = [];
+  let currentWidth = 0;
+  let currentStart = block.sourceStart;
+  let currentEnd = block.sourceStart;
+  let lineIndex = 0;
+
+  const pushLine = () => {
+    const marker =
+      lineIndex === 0 && (block.type === 'ul' || block.type === 'ol')
+        ? {
+            text: block.marker ?? '•',
+            x: indent,
+            y: 0,
+            width: markerWidth,
+            height: lineHeight,
+            fontFamily: blockStyle.fontFamily,
+            fontSize: blockStyle.fontSize,
+            fontWeight: '700' as TextElement['fontWeight'],
+            italic: false,
+            fill: blockStyle.fill,
+            letterSpacing: blockStyle.letterSpacing,
+            code: false,
+          }
+        : null;
+
+    lines.push({
+      y: 0,
+      height: lineHeight,
+      sourceStart: currentStart,
+      sourceEnd: currentEnd,
+      quoteBar: block.type === 'quote',
+      runs: marker ? [marker, ...currentRuns] : currentRuns,
+    });
+    currentRuns = [];
+    currentWidth = 0;
+    currentStart = currentEnd;
+    lineIndex += 1;
+  };
+
+  for (const run of block.runs) {
+    const style = getMarkdownRunStyle(block, run, preferences);
+    const parts = splitMarkdownRun(context, run, style, maxLineWidth);
+
+    for (const part of parts) {
+      const width = measureMarkdownText(context, part.text, style);
+      if (currentRuns.length && currentWidth + width > maxLineWidth) {
+        pushLine();
+      }
+
+      if (!currentRuns.length) {
+        currentStart = part.sourceStart;
+      }
+
+      currentRuns.push({
+        text: part.text,
+        x: xStart + currentWidth,
+        y: 0,
+        width,
+        height: lineHeight,
+        fontFamily: style.fontFamily,
+        fontSize: style.fontSize,
+        fontWeight: style.fontWeight,
+        italic: style.italic,
+        fill: style.fill,
+        letterSpacing: style.letterSpacing,
+        code: style.code,
+      });
+      currentWidth += width;
+      currentEnd = part.sourceEnd;
+    }
+  }
+
+  if (currentRuns.length) {
+    pushLine();
+  }
+
+  if (lines.length) {
+    lines[lines.length - 1].height += blockGap;
+  }
+
+  return lines;
+};
+
+const paginateMarkdownText = (text: string, preferences: EditorPreferences): { chunks: MarkdownChunk[]; truncated: boolean } => {
+  const contentWidth = CANVAS_WIDTH - 192 - preferences.textStyle.padding * 2;
+  const contentHeight = CANVAS_HEIGHT - 240 - preferences.textStyle.padding * 2;
+  const pages: MarkdownLayoutLine[][] = [];
+  const currentLines: MarkdownLayoutLine[] = [];
+  let currentHeight = 0;
+  let truncated = false;
+
+  const appendLine = (line: MarkdownLayoutLine) => {
+    if (currentLines.length && currentHeight + line.height > contentHeight) {
+      pages.push([...currentLines]);
+      currentLines.length = 0;
+      currentHeight = 0;
+    }
+
+    currentLines.push({ ...line, y: currentHeight });
+    currentHeight += line.height;
+  };
+
+  for (const block of parseMarkdownBlocks(text)) {
+    if (pages.length >= MAX_PAGES) {
+      truncated = true;
+      break;
+    }
+
+    for (const line of layoutMarkdownBlock(block, preferences, contentWidth)) {
+      appendLine(line);
+      if (pages.length >= MAX_PAGES) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+
+  if (currentLines.length && pages.length < MAX_PAGES) {
+    pages.push([...currentLines]);
+  } else if (currentLines.length) {
+    truncated = true;
+  }
+
+  const chunks = pages.slice(0, MAX_PAGES).map((lines, pageIndex) => {
+    const startOffset = lines[0]?.sourceStart ?? 0;
+    const endOffset = lines[lines.length - 1]?.sourceEnd ?? startOffset;
+    return {
+      text: text.slice(startOffset, endOffset),
+      startOffset,
+      endOffset,
+      lines: lines.map((line, lineIndex) => ({
+        ...line,
+        id: `${pageIndex}-${lineIndex}`,
+        runs: line.runs.map((run) => ({ ...run })),
+      })),
+    };
+  });
+
+  return { chunks, truncated };
 };
 
 const paginateFlowText = (text: string, preferences: EditorPreferences): { chunks: FlowChunk[]; truncated: boolean } => {
@@ -871,12 +1562,15 @@ const buildFlowChunks = (text: string, preferences: EditorPreferences): { chunks
   paginateFlowText(text, preferences);
 
 const hasManualElements = (page: Page, flowId: string) =>
-  page.elements.some((element) => element.type !== 'text' || element.flowId !== flowId);
+  page.elements.some((element) => (element.type !== 'text' && element.type !== 'markdown') || element.flowId !== flowId);
+
+const isFlowElement = (element: CanvasElement, flowId?: string | null): element is FlowElement =>
+  (element.type === 'text' || element.type === 'markdown') && Boolean(element.flowId) && (!flowId || element.flowId === flowId);
 
 const findFlowElementByOffset = (pages: Page[], flowId: string, offset: number) => {
   for (const page of pages) {
     for (const element of page.elements) {
-      if (element.type !== 'text' || element.flowId !== flowId) {
+      if (!isFlowElement(element, flowId)) {
         continue;
       }
 
@@ -890,7 +1584,7 @@ const findFlowElementByOffset = (pages: Page[], flowId: string, offset: number) 
 
   const flowElements = pages.flatMap((page) =>
     page.elements
-      .filter((element): element is TextElement => element.type === 'text' && element.flowId === flowId)
+      .filter((element): element is FlowElement => isFlowElement(element, flowId))
       .map((element) => ({ page, element })),
   );
 
@@ -898,7 +1592,7 @@ const findFlowElementByOffset = (pages: Page[], flowId: string, offset: number) 
 };
 
 const getFlowBackgroundSource = (pages: Page[], flowId: string, preferences: EditorPreferences, fallbackImage: BackgroundImage | null) => {
-  const flowPages = pages.filter((page) => page.elements.some((element) => element.type === 'text' && element.flowId === flowId));
+  const flowPages = pages.filter((page) => page.elements.some((element) => isFlowElement(element, flowId)));
   const source = flowPages[flowPages.length - 1] ?? pages[pages.length - 1];
 
   return {
@@ -912,17 +1606,19 @@ const reflowPages = (
   currentPages: Page[],
   preferences: EditorPreferences,
   flowId: string,
+  flowFormat: FlowFormat,
   fallbackBackgroundImage: BackgroundImage | null,
 ) => {
-  const { chunks, truncated } = buildFlowChunks(text, preferences);
+  const { chunks, truncated } =
+    flowFormat === 'markdown' ? paginateMarkdownText(text, preferences) : buildFlowChunks(text, preferences);
   const backgroundSource = getFlowBackgroundSource(currentPages, flowId, preferences, fallbackBackgroundImage);
-  const basePages = currentPages.map((page) => ({
+  const basePages: Page[] = currentPages.map((page) => ({
     ...clonePage(page),
-    elements: page.elements.filter((element) => element.type !== 'text' || element.flowId !== flowId),
+    elements: page.elements.filter((element): element is CanvasElement => !isFlowElement(element, flowId)),
   }));
 
   const requiredPageCount = Math.max(1, chunks.length);
-  const workingPages = [...basePages];
+  const workingPages: Page[] = [...basePages];
 
   while (workingPages.length < requiredPageCount && workingPages.length < MAX_PAGES) {
     const page = createPage(workingPages.length, preferences, backgroundSource.backgroundImage ? { ...backgroundSource.backgroundImage } : null);
@@ -937,13 +1633,17 @@ const reflowPages = (
       continue;
     }
 
-    const flowElement = buildTextElement(chunk.text, preferences, index, {
-      flowId,
-      flowSegmentIndex: index,
-      flowStartOffset: chunk.startOffset,
-      flowEndOffset: chunk.endOffset,
-    });
-    const manualElements = workingPages[index].elements;
+    const flowElement =
+      flowFormat === 'markdown'
+        ? buildMarkdownElement(chunk as MarkdownChunk, preferences, index, flowId)
+        : buildTextElement(chunk.text, preferences, index, {
+            flowId,
+            flowSegmentIndex: index,
+            flowStartOffset: chunk.startOffset,
+            flowEndOffset: chunk.endOffset,
+            flowFormat: 'plain',
+          });
+    const manualElements: CanvasElement[] = workingPages[index].elements;
     const nextZ = manualElements.length ? Math.min(...manualElements.map((element) => element.zIndex)) - 1 : 1;
     workingPages[index] = {
       ...workingPages[index],
@@ -1128,6 +1828,65 @@ function ElementNode({ element, onSelect, onChange, onBeginEditText }: ElementNo
 
   if (element.type === 'image') {
     return <KonvaImage {...commonProps} image={image ?? undefined} listening={Boolean(image)} />;
+  }
+
+  if (element.type === 'markdown') {
+    return (
+      <Group {...commonProps}>
+        <Rect
+          width={element.width}
+          height={element.height}
+          fill={element.backgroundColor === 'transparent' ? undefined : element.backgroundColor}
+          cornerRadius={22}
+          listening={false}
+        />
+        <Group x={element.padding} y={element.padding} onDblClick={() => onBeginEditText(element.id)} onDblTap={() => onBeginEditText(element.id)}>
+          {element.lines.map((line) => (
+            <Group key={line.id} y={line.y}>
+              {line.quoteBar && (
+                <Rect x={0} y={2} width={8} height={Math.max(12, line.height - 8)} fill={withAlpha(element.fill, 0.32)} cornerRadius={4} listening={false} />
+              )}
+              {line.divider && (
+                <Line
+                  points={[0, line.height / 2, element.width - element.padding * 2, line.height / 2]}
+                  stroke={withAlpha(element.fill, 0.22)}
+                  strokeWidth={3}
+                  lineCap="round"
+                  listening={false}
+                />
+              )}
+              {line.runs.map((run, runIndex) => (
+                <Group key={`${line.id}-${runIndex}`} x={run.x} y={run.y}>
+                  {run.code && (
+                    <Rect
+                      x={-5}
+                      y={Math.max(0, (run.height - run.fontSize * 1.24) / 2)}
+                      width={run.width + 10}
+                      height={run.fontSize * 1.24}
+                      fill={withAlpha(run.fill, 0.1)}
+                      cornerRadius={6}
+                      listening={false}
+                    />
+                  )}
+                  <KonvaText
+                    text={run.text}
+                    fill={run.fill}
+                    fontFamily={run.fontFamily}
+                    fontSize={run.fontSize}
+                    fontStyle={`${run.italic ? 'italic' : 'normal'} ${run.fontWeight === '400' ? 'normal' : 'bold'}`}
+                    fontVariant="normal"
+                    letterSpacing={run.letterSpacing}
+                    width={run.width + 2}
+                    height={run.height}
+                    listening={false}
+                  />
+                </Group>
+              ))}
+            </Group>
+          ))}
+        </Group>
+      </Group>
+    );
   }
 
   return (
@@ -1320,6 +2079,7 @@ function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const backgroundInputRef = useRef<HTMLInputElement>(null);
   const pagesAreaRef = useRef<HTMLDivElement>(null);
+  const articleTextareaRef = useRef<HTMLTextAreaElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const stageRefs = useRef(new Map<string, Konva.Stage>());
   const transformerRefs = useRef(new Map<string, Konva.Transformer>());
@@ -1330,6 +2090,7 @@ function App() {
     articleText: initialStateRef.current.articleText,
     flowText: initialStateRef.current.flowText,
     flowId: initialStateRef.current.flowId,
+    flowFormat: initialStateRef.current.flowFormat,
     hasFlowLayout: initialStateRef.current.hasFlowLayout,
   });
   const restoredFromWorkspaceRef = useRef(initialStateRef.current.restoredFromWorkspace);
@@ -1342,6 +2103,7 @@ function App() {
   const [articleText, setArticleText] = useState(() => initialStateRef.current.articleText);
   const [flowText, setFlowText] = useState(() => initialStateRef.current.flowText);
   const [flowId, setFlowId] = useState<string | null>(() => initialStateRef.current.flowId);
+  const [flowFormat, setFlowFormat] = useState<FlowFormat>(() => initialStateRef.current.flowFormat);
   const [hasFlowLayout, setHasFlowLayout] = useState(() => initialStateRef.current.hasFlowLayout);
   const [templates, setTemplates] = useState<TemplateItem[]>([]);
   const [templateStatus, setTemplateStatus] = useState('模板加载中');
@@ -1367,6 +2129,7 @@ function App() {
     articleText: initialStateRef.current.articleText,
     flowText: initialStateRef.current.flowText,
     flowId: initialStateRef.current.flowId,
+    flowFormat: initialStateRef.current.flowFormat,
     hasFlowLayout: initialStateRef.current.hasFlowLayout,
   });
 
@@ -1380,9 +2143,13 @@ function App() {
   const canRedo = historyIndex < history.length - 1;
   const displayText = hasFlowLayout ? flowText : articleText;
   const estimatedPages = useMemo(() => {
+    if (flowFormat === 'markdown') {
+      return clamp(Math.max(1, paginateMarkdownText(displayText, preferences).chunks.length), 1, MAX_PAGES);
+    }
+
     const chunks = normalizeParagraphs(displayText).flatMap((paragraph) => splitLongParagraph(paragraph, estimateCharsPerPage(preferences)));
     return clamp(Math.max(1, chunks.length), 1, MAX_PAGES);
-  }, [displayText, preferences]);
+  }, [displayText, flowFormat, preferences]);
   const currentBackgroundImage = activePage?.backgroundImage ?? null;
 
   const showToast = useCallback((kind: ToastKind, message: string) => {
@@ -1406,6 +2173,7 @@ function App() {
       articleText,
       flowText,
       flowId,
+      flowFormat,
       hasFlowLayout,
     };
 
@@ -1423,7 +2191,7 @@ function App() {
         window.clearTimeout(workspaceSaveTimerRef.current);
       }
     };
-  }, [activePageId, articleText, flowId, flowText, hasFlowLayout, pages, showToast]);
+  }, [activePageId, articleText, flowFormat, flowId, flowText, hasFlowLayout, pages, showToast]);
 
   useEffect(() => {
     const saveLatestWorkspace = () => {
@@ -1449,6 +2217,7 @@ function App() {
       nextArticleText: string,
       nextFlowText: string,
       nextFlowId: string | null,
+      nextFlowFormat: FlowFormat,
       nextHasFlowLayout: boolean,
     ) => {
       const base = historyRef.current.slice(0, historyIndexRef.current + 1);
@@ -1460,6 +2229,7 @@ function App() {
           articleText: nextArticleText,
           flowText: nextFlowText,
           flowId: nextFlowId,
+          flowFormat: nextFlowFormat,
           hasFlowLayout: nextHasFlowLayout,
         },
       ];
@@ -1486,6 +2256,7 @@ function App() {
         articleText?: string;
         flowText?: string;
         flowId?: string | null;
+        flowFormat?: FlowFormat;
         hasFlowLayout?: boolean;
       },
       options?: { message?: string; kind?: ToastKind },
@@ -1496,8 +2267,9 @@ function App() {
         const nextArticleText = produced.articleText ?? (produced.flowText !== undefined ? produced.flowText : articleText);
         const nextFlowText = produced.flowText ?? flowText;
         const nextFlowId = produced.flowId !== undefined ? produced.flowId : flowId;
+        const nextFlowFormat = produced.flowFormat ?? flowFormat;
         const nextHasFlowLayout = produced.hasFlowLayout ?? hasFlowLayout;
-        pushHistory(produced.pages, nextActivePageId, nextArticleText, nextFlowText, nextFlowId, nextHasFlowLayout);
+        pushHistory(produced.pages, nextActivePageId, nextArticleText, nextFlowText, nextFlowId, nextFlowFormat, nextHasFlowLayout);
 
         if (produced.activePageId !== undefined) {
           setActivePageId(produced.activePageId);
@@ -1521,6 +2293,10 @@ function App() {
           setFlowId(produced.flowId);
         }
 
+        if (produced.flowFormat !== undefined) {
+          setFlowFormat(produced.flowFormat);
+        }
+
         if (produced.hasFlowLayout !== undefined) {
           setHasFlowLayout(produced.hasFlowLayout);
         }
@@ -1532,7 +2308,7 @@ function App() {
         showToast(options.kind ?? 'success', options.message);
       }
     },
-    [activePageId, flowId, flowText, hasFlowLayout, pushHistory, showToast],
+    [activePageId, articleText, flowFormat, flowId, flowText, hasFlowLayout, pushHistory, showToast],
   );
 
   const setStageRef = useCallback((pageId: string, stage: Konva.Stage | null) => {
@@ -1551,7 +2327,7 @@ function App() {
     }
   }, []);
 
-  const updateActivePage = useCallback(
+const updateActivePage = useCallback(
     (patch: Partial<Page>, options?: { message?: string }) => {
       if (!activePage) {
         return;
@@ -1633,7 +2409,7 @@ function App() {
       const run = () => {
         commitPages(
           (current) => {
-            const result = reflowPages(nextText, current, preferences, nextFlowId, sourceBackground);
+            const result = reflowPages(nextText, current, preferences, nextFlowId, flowFormat, sourceBackground);
             const target = typeof options?.selectionOffset === 'number' ? findFlowElementByOffset(result.pages, nextFlowId, options.selectionOffset) : null;
             return {
               pages: result.pages,
@@ -1641,6 +2417,7 @@ function App() {
               selectedId: target?.element.id ?? null,
               flowText: nextText,
               flowId: nextFlowId,
+              flowFormat,
               hasFlowLayout: true,
             };
           },
@@ -1667,7 +2444,7 @@ function App() {
 
       pendingReflowTimerRef.current = window.setTimeout(run, 300);
     },
-    [activePageId, commitPages, currentBackgroundImage, flowId, preferences],
+    [activePageId, commitPages, currentBackgroundImage, flowFormat, flowId, preferences],
   );
 
   const addText = useCallback(() => {
@@ -1969,19 +2746,20 @@ function App() {
     const nextFlowId = flowId ?? makeId();
     commitPages(
       (current) => {
-        const result = reflowPages(sourceText, current, preferences, nextFlowId, currentBackgroundImage ? { ...currentBackgroundImage } : null);
+        const result = reflowPages(sourceText, current, preferences, nextFlowId, flowFormat, currentBackgroundImage ? { ...currentBackgroundImage } : null);
         return {
           pages: result.pages,
           activePageId: result.pages[0]?.id ?? activePageId,
           selectedId: null,
           flowText: sourceText,
           flowId: nextFlowId,
+          flowFormat,
           hasFlowLayout: true,
         };
       },
       { message: '正文流已创建，修改文案会自动重排' },
     );
-  }, [activePageId, commitPages, currentBackgroundImage, displayText, flowId, preferences, showToast]);
+  }, [activePageId, commitPages, currentBackgroundImage, displayText, flowFormat, flowId, preferences, showToast]);
 
   const undo = useCallback(() => {
     if (!canUndo) {
@@ -1997,6 +2775,7 @@ function App() {
     setArticleText(snapshot.articleText);
     setFlowText(snapshot.flowText);
     setFlowId(snapshot.flowId);
+    setFlowFormat(snapshot.flowFormat);
     setHasFlowLayout(snapshot.hasFlowLayout);
     setSelectedId(null);
   }, [canUndo, history, historyIndex]);
@@ -2015,6 +2794,7 @@ function App() {
     setArticleText(snapshot.articleText);
     setFlowText(snapshot.flowText);
     setFlowId(snapshot.flowId);
+    setFlowFormat(snapshot.flowFormat);
     setHasFlowLayout(snapshot.hasFlowLayout);
     setSelectedId(null);
   }, [canRedo, history, historyIndex]);
@@ -2029,6 +2809,7 @@ function App() {
         articleText: '',
         flowText: '',
         flowId: null,
+        flowFormat,
         hasFlowLayout: false,
       }),
       { kind: 'info', message: '画布已清空' },
@@ -2040,7 +2821,7 @@ function App() {
     if (!flowId) {
       setArticleText('');
       setFlowText('');
-      pushHistory(pages, activePageId, '', '', null, false);
+      pushHistory(pages, activePageId, '', '', null, flowFormat, false);
       return;
     }
 
@@ -2049,29 +2830,40 @@ function App() {
         pages: current.map((page, index) => ({
           ...page,
           name: `第 ${index + 1} 页`,
-          elements: page.elements.filter((element) => element.type !== 'text' || element.flowId !== flowId),
+          elements: page.elements.filter((element) => !isFlowElement(element, flowId)),
         })),
         selectedId: null,
         articleText: '',
         flowText: '',
         flowId: null,
+        flowFormat,
         hasFlowLayout: false,
       }),
       { kind: 'info', message: '正文流已清空' },
     );
     setArticleText('');
-  }, [activePageId, commitPages, flowId, pages, pushHistory]);
+  }, [activePageId, commitPages, flowFormat, flowId, pages, pushHistory]);
 
   const beginEditText = useCallback(
     (pageId: string, elementId: string) => {
       const page = pages.find((item) => item.id === pageId);
       const element = page?.elements.find((item) => item.id === elementId);
-      if (element?.type !== 'text') {
+      if (!element || (element.type !== 'text' && element.type !== 'markdown')) {
         return;
       }
 
       setActivePageId(pageId);
       setSelectedId(elementId);
+
+      if (element.type === 'markdown') {
+        showToast('info', 'Markdown 模式请在左侧源码区编辑，右侧会自动重排预览');
+        window.setTimeout(() => {
+          articleTextareaRef.current?.focus();
+          const startOffset = clamp(element.flowStartOffset ?? 0, 0, (flowText || articleText).length);
+          articleTextareaRef.current?.setSelectionRange(startOffset, startOffset);
+        }, 20);
+        return;
+      }
 
       if (element.flowId) {
         const stage = stageRefs.current.get(pageId);
@@ -2114,7 +2906,7 @@ function App() {
       setEditingText({ pageId, elementId });
       window.setTimeout(() => textareaRef.current?.focus(), 20);
     },
-    [articleText, flowText, pages, stageScale],
+    [articleText, flowText, pages, showToast, stageScale],
   );
 
   const commitTextDraft = useCallback(() => {
@@ -2131,15 +2923,15 @@ function App() {
       return;
     }
 
-    pushHistory(pages, activePageId, articleText, flowText, flowId, hasFlowLayout);
+    pushHistory(pages, activePageId, articleText, flowText, flowId, flowFormat, hasFlowLayout);
     setInlineEditor(null);
-  }, [activePageId, articleText, flowId, flowText, hasFlowLayout, inlineEditor, pages, pushHistory]);
+  }, [activePageId, articleText, flowFormat, flowId, flowText, hasFlowLayout, inlineEditor, pages, pushHistory]);
 
   const updateInlineFlowText = useCallback(
     (nextText: string, absoluteCursor: number, editor: InlineEditorState) => {
       const nextFlowId = editor.flowId;
       const sourceBackground = currentBackgroundImage ? { ...currentBackgroundImage } : null;
-      const result = reflowPages(nextText, pages, preferences, nextFlowId, sourceBackground);
+      const result = reflowPages(nextText, pages, preferences, nextFlowId, 'plain', sourceBackground);
       const target = findFlowElementByOffset(result.pages, nextFlowId, absoluteCursor);
 
       setFlowText(nextText);
@@ -2191,9 +2983,9 @@ function App() {
       }
 
       setArticleText(nextText);
-      pushHistory(pages, activePageId, nextText, flowText, flowId, hasFlowLayout);
+      pushHistory(pages, activePageId, nextText, flowText, flowId, flowFormat, hasFlowLayout);
     },
-    [activePageId, applyFlowText, flowId, flowText, hasFlowLayout, pages, pushHistory],
+    [activePageId, applyFlowText, flowFormat, flowId, flowText, hasFlowLayout, pages, pushHistory],
   );
 
   const updateInlineDraft = useCallback(
@@ -2332,7 +3124,7 @@ function App() {
 
       persistPreferences(() => nextPreferences);
       commitPages((current) => {
-        const result = reflowPages(flowText, current, nextPreferences, flowId, currentBackgroundImage ? { ...currentBackgroundImage } : null);
+        const result = reflowPages(flowText, current, nextPreferences, flowId, flowFormat, currentBackgroundImage ? { ...currentBackgroundImage } : null);
         return {
           pages: result.pages,
           selectedId: null,
@@ -2391,7 +3183,7 @@ function App() {
 
     if (hasFlowLayout && flowId) {
       commitPages((current) => {
-        const result = reflowPages(flowText, current, nextPreferences, flowId, currentBackgroundImage ? { ...currentBackgroundImage } : null);
+        const result = reflowPages(flowText, current, nextPreferences, flowId, flowFormat, currentBackgroundImage ? { ...currentBackgroundImage } : null);
         return {
           pages: result.pages,
           selectedId: null,
@@ -2404,6 +3196,34 @@ function App() {
       updateSelectedText(key as keyof TextElement, value as TextElement[keyof TextElement]);
     }
   };
+
+  const updateFlowFormat = useCallback(
+    (nextFormat: FlowFormat) => {
+      if (nextFormat === flowFormat) {
+        return;
+      }
+
+      setFlowFormat(nextFormat);
+
+      if (!hasFlowLayout || !flowId) {
+        pushHistory(pages, activePageId, articleText, flowText, flowId, nextFormat, hasFlowLayout);
+        return;
+      }
+
+      commitPages(
+        (current) => {
+          const result = reflowPages(flowText, current, preferences, flowId, nextFormat, currentBackgroundImage ? { ...currentBackgroundImage } : null);
+          return {
+            pages: result.pages,
+            selectedId: null,
+            flowFormat: nextFormat,
+          };
+        },
+        { kind: 'info', message: nextFormat === 'markdown' ? '已切换为 Markdown 排版' : '已切换为普通文本排版' },
+      );
+    },
+    [activePageId, articleText, commitPages, currentBackgroundImage, flowFormat, flowId, flowText, hasFlowLayout, pages, preferences, pushHistory],
+  );
 
   useEffect(() => {
     const urls = Array.from(new Set(fontOptions.map((font) => font.url)));
@@ -2484,6 +3304,7 @@ function App() {
         articleText,
         flowText,
         flowId,
+        flowFormat,
         hasFlowLayout,
       };
       historyRef.current = [snapshot];
@@ -2492,7 +3313,7 @@ function App() {
       setHistoryIndex(0);
       return nextPages;
     });
-  }, [activePageId, articleText, flowId, flowText, hasFlowLayout, pages, preferences.backgroundColor, preferences.backgroundFit, preferences.backgroundTemplateId, templates]);
+  }, [activePageId, articleText, flowFormat, flowId, flowText, hasFlowLayout, pages, preferences.backgroundColor, preferences.backgroundFit, preferences.backgroundTemplateId, templates]);
 
   useEffect(() => {
     const updateScale = () => {
@@ -2774,13 +3595,27 @@ function App() {
           </div>
 
           <textarea
+            ref={articleTextareaRef}
             className="article-textarea"
             value={displayText}
-            placeholder="把小红书正文粘贴到这里。空行会优先作为自然段，点击一键排版后会自动拆成多页。"
+            placeholder={
+              flowFormat === 'markdown'
+                ? '在这里输入 Markdown 源码，例如 # 标题、**加粗**、- 列表。右侧会自动分页预览。'
+                : '把小红书正文粘贴到这里。空行会优先作为自然段，点击一键排版后会自动拆成多页。'
+            }
             onChange={(event) => {
               updateArticleText(event.target.value);
             }}
           />
+
+          <div className="format-switch" aria-label="正文格式">
+            <button type="button" className={flowFormat === 'plain' ? 'active' : ''} onClick={() => updateFlowFormat('plain')}>
+              普通文本
+            </button>
+            <button type="button" className={flowFormat === 'markdown' ? 'active' : ''} onClick={() => updateFlowFormat('markdown')}>
+              Markdown
+            </button>
+          </div>
 
           <div className="article-actions">
             <button className="text-button primary" type="button" disabled={!displayText.trim()} onClick={runAutoLayout}>
@@ -2794,7 +3629,7 @@ function App() {
                   clearFlowLayout();
                 } else {
                   setArticleText('');
-                  pushHistory(pages, activePageId, '', flowText, flowId, hasFlowLayout);
+                  pushHistory(pages, activePageId, '', flowText, flowId, flowFormat, hasFlowLayout);
                 }
               }}
             >
@@ -2805,7 +3640,7 @@ function App() {
           <div className="article-meta">
             <span>最多 {MAX_PAGES} 页</span>
             <span>默认字号 {preferences.textStyle.fontSize}</span>
-            <span>{hasFlowLayout ? '修改文案会自动联动重排' : '一键排版后启用正文流'}</span>
+            <span>{flowFormat === 'markdown' ? 'Markdown 源码编辑，右侧预览' : hasFlowLayout ? '修改文案会自动联动重排' : '一键排版后启用正文流'}</span>
           </div>
 
           <div className="insert-tools">
@@ -2844,17 +3679,23 @@ function App() {
           <div className="element-panel">
             <div className="panel-heading compact-heading">
               <div>
-                <h2>{selectedElement ? (selectedElement.type === 'text' ? '文本元素' : '图片元素') : '元素属性'}</h2>
+                <h2>{selectedElement ? (selectedElement.type === 'image' ? '图片元素' : selectedElement.type === 'markdown' ? 'Markdown 正文' : '文本元素') : '元素属性'}</h2>
                 <span>
                   {selectedElement
-                    ? selectedElement.type === 'text' && selectedElement.flowId
-                      ? '正文流文本，会联动后续页面'
+                    ? isFlowElement(selectedElement)
+                      ? selectedElement.type === 'markdown'
+                        ? 'Markdown 正文流，请在左侧源码区编辑'
+                        : '正文流文本，会联动后续页面'
                       : `当前第 ${activePageIndex + 1} 页`
                     : '选中画布元素后编辑'}
                 </span>
               </div>
               <Layers size={18} />
             </div>
+
+            {selectedElement?.type === 'markdown' && (
+              <div className="flow-notice">Markdown 正文流由左侧源码驱动。双击画布会定位到左侧输入区，右侧自动分页预览。</div>
+            )}
 
             {selectedElement?.type === 'text' && (
               <>
@@ -2926,7 +3767,7 @@ function App() {
                     onChange={(event) => {
                       if (selectedElement.type === 'image') {
                         updateSelectedImage('opacity', Number(event.target.value));
-                      } else {
+                      } else if (selectedElement.type === 'text') {
                         updateSelectedText('opacity', Number(event.target.value));
                       }
                     }}
